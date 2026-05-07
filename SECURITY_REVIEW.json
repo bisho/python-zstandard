@@ -1,0 +1,43 @@
+{
+  "scan_metadata": {
+    "repository": "bisho/python-zstandard",
+    "scan_date": "2026-05-07T23:03:01Z",
+    "scan_type": "at-rest cron",
+    "branch": "main"
+  },
+  "findings": [
+    {
+      "severity": "medium",
+      "location": "c-ext/backend_c.c:292-301",
+      "description": "Integer overflow in `roundpow2()` causes heap buffer overflow on 32-bit platforms. The function rounds a `size_t` up to the next power of 2 using a bit-manipulation pattern, but for input values greater than `SIZE_MAX/2` (i.e., >2GB on 32-bit), the final increment wraps around to 0. This zero is then passed to `malloc(0)`, which returns a near-zero-size allocation. The caller then passes this undersized buffer to `ZSTD_decompressStream()` with the original (large) size as `outBuffer.size`, causing ZSTD to write decompressed data far beyond the allocated region.",
+      "impact": "Heap buffer overflow on 32-bit platforms when decompressing attacker-controlled zstd frames via `multi_decompress_to_buffer()`. Could lead to arbitrary code execution. The library ships i686 (32-bit x86) wheels via CI.",
+      "verified": true,
+      "attack_path": "1. Attacker crafts a zstd frame with `frameContentSize` set to a value between 2,147,483,649 (2GB+1) and 4,294,967,295 (4GB-1) in the frame header, with a small amount of actual compressed data.\n2. Victim application running on a 32-bit platform calls `ZstdDecompressor.multi_decompress_to_buffer([attacker_frame])`.\n3. In `decompress_worker()`, `ZSTD_getFrameContentSize()` reads the declared size (e.g., 3GB). The check `decompressedSize > SIZE_MAX` passes since 3GB < 4GB on 32-bit.\n4. `roundpow2(3GB)` overflows: `i-- = 0xBFFFFFFF`, OR operations fill all 32 bits to `0xFFFFFFFF`, `i++ = 0`.\n5. `malloc(0)` returns a tiny allocation (e.g., 16 bytes on glibc).\n6. `ZSTD_decompressStream()` is called with `outBuffer.size = 3GB` but the buffer is only ~16 bytes.\n7. ZSTD writes decompressed output sequentially, overflowing the heap allocation before detecting the content size mismatch at frame completion.\n8. Heap corruption enables potential code execution.",
+      "evidence": [
+        "c-ext/backend_c.c:292-301 (roundpow2 function)",
+        "c-ext/decompressor.c:1028-1034 (allocation using roundpow2 result)",
+        "c-ext/decompressor.c:1140-1150 (ZSTD_decompressStream with undersized buffer)",
+        "c-ext/decompressor.c:1006-1012 (SIZE_MAX check that allows 2GB-4GB on 32-bit)",
+        ".github/workflows/wheel.yml:15 (i686 wheels built in CI)"
+      ],
+      "remediation": "Add overflow protection to `roundpow2()` by either:\n1. Checking for overflow before the final increment: if all bits are set after the OR operations, return `SIZE_MAX` or error.\n2. Adding `i |= i >> 32;` for 64-bit platforms (handles the missing 64-bit propagation).\n3. Adding an explicit check in `decompress_worker()`: if `roundpow2()` returns 0 for a non-zero input, treat it as an allocation failure.\n\nExample fix:\n```c\nsize_t roundpow2(size_t i) {\n    if (i == 0) return 0;\n    i--;\n    i |= i >> 1;\n    i |= i >> 2;\n    i |= i >> 4;\n    i |= i >> 8;\n    i |= i >> 16;\n#if SIZE_MAX > 0xFFFFFFFF\n    i |= i >> 32;\n#endif\n    if (i == SIZE_MAX) return SIZE_MAX; /* overflow guard */\n    i++;\n    return i;\n}\n```",
+      "poc_video_notes": "PoC video not feasible: requires a 32-bit Python environment and crafted zstd frame binary. The integer overflow in roundpow2 is provable by code analysis — for input 0x80000001 on 32-bit, the function demonstrably returns 0."
+    },
+    {
+      "severity": "medium",
+      "location": "c-ext/backend_c.c:313-332",
+      "description": "Heap buffer overflow in `safe_pybytes_resize()` when shrinking a bytes object with reference count > 1. The function handles the case where `_PyBytes_Resize()` cannot be used (refcount > 1) by allocating a new buffer and copying data. However, the `memcpy` unconditionally copies `PyBytes_GET_SIZE(*obj)` bytes (the OLD size) regardless of whether the new buffer is smaller. When the new `size` < old size (shrink operation), this copies more bytes than the destination can hold, causing a heap buffer overflow.",
+      "impact": "Heap buffer overflow that could lead to memory corruption. Currently a latent vulnerability — existing call sites that perform shrink operations create bytes objects with `PyBytes_FromStringAndSize(NULL, ...)` which avoids CPython's interning (so refcount is always 1 for size > 0, taking the safe `_PyBytes_Resize` path). However, the function was explicitly designed for refcount > 1 scenarios, and any future code change or CPython behavior change that results in a shared-refcount bytes object being shrunk would trigger corruption.",
+      "verified": true,
+      "attack_path": "1. The `safe_pybytes_resize()` function at line 325 copies `PyBytes_GET_SIZE(*obj)` bytes into a new buffer of `size` bytes.\n2. When `size < PyBytes_GET_SIZE(*obj)` (shrink) AND `refcnt > 1`, this is a heap overflow: `memcpy(new_buf[size], old_buf, old_size)` where `old_size > size`.\n3. Current shrink call sites (decompressor.c:376, decompressoriterator.c:83, decompressionreader.c:277/309/399, compressionreader.c:330/462) all create the bytes object with `str=NULL`, which prevents CPython interning — so refcount is always 1 and the safe `_PyBytes_Resize` path is taken.\n4. Grow call sites in decompressobj.c:76 and compressobj.c:63 DO encounter refcount > 1 (via single-byte interning), but growing copies fewer bytes into a larger buffer, which is safe.\n5. The vulnerability is latent: triggered only if a future code path shrinks a bytes object that was created with content (non-NULL str) of size 1.",
+      "evidence": [
+        "c-ext/backend_c.c:325-326 (memcpy uses old size unconditionally)",
+        "c-ext/backend_c.c:304-311 (comment acknowledging refcount > 1 scenario)",
+        "c-ext/decompressor.c:376 (shrink call site — currently safe due to NULL creation)",
+        "c-ext/decompressobj.c:76 (grow call site — safe, but demonstrates refcnt > 1 path is real)"
+      ],
+      "remediation": "Use `Py_MIN(PyBytes_GET_SIZE(*obj), size)` for the memcpy length to ensure the copy never exceeds the destination buffer:\n\n```c\nint safe_pybytes_resize(PyObject **obj, Py_ssize_t size) {\n    PyObject *tmp;\n\n    if ((*obj)->ob_refcnt == 1) {\n        return _PyBytes_Resize(obj, size);\n    }\n\n    tmp = PyBytes_FromStringAndSize(NULL, size);\n    if (!tmp) {\n        return -1;\n    }\n\n    memcpy(PyBytes_AS_STRING(tmp), PyBytes_AS_STRING(*obj),\n           Py_MIN(PyBytes_GET_SIZE(*obj), size));\n\n    Py_DECREF(*obj);\n    *obj = tmp;\n\n    return 0;\n}\n```",
+      "poc_video_notes": "PoC video not feasible: the vulnerable code path (shrink + refcount > 1) is not currently reachable from Python API calls. The bug is provable by code inspection — the memcpy length is always the old buffer size regardless of the new size."
+    }
+  ]
+}
