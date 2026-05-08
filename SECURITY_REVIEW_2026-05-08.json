@@ -1,0 +1,63 @@
+{
+  "scan_date": "2026-05-08",
+  "repository": "bisho/python-zstandard",
+  "scan_type": "at-rest-codebase-review",
+  "summary": {
+    "total_findings": 3,
+    "critical": 0,
+    "high": 1,
+    "medium": 2
+  },
+  "findings": [
+    {
+      "severity": "high",
+      "location": "c-ext/decompressor.c:1563",
+      "description": "Out-of-bounds heap read in `multi_decompress_to_buffer` when processing `ZstdBufferWithSegmentsCollection` frames with a `decompressed_sizes` buffer.\n\nThe size validation guard on line 1563 compares `frameSizes.len` (byte length of the buffer) to `frameCount` (number of elements), instead of `frameCount * sizeof(unsigned long long)`. Since `sizeof(unsigned long long) == 8`, the check passes when the buffer is 8x too small. The subsequent loop reads `frameSizesP[offset]` for each segment, accessing memory far beyond the buffer boundary.\n\nThe correct check (present in both the `ZstdBufferWithSegments` path at line 1500-1502 and the `list` path at line 1628-1630) is `frameSizes.len != frameCount * (Py_ssize_t)sizeof(unsigned long long)`. The Collection path omits the multiplication.",
+      "impact": "An attacker who can influence the arguments to `multi_decompress_to_buffer` (e.g., via an application that processes untrusted compressed data batches) can trigger an out-of-bounds read of `(frameCount - 1) * 8` bytes from adjacent heap memory. The OOB-read values are then used as `decompressedSize` arguments that drive memory allocation in worker threads. Garbage values can cause:\n- **Information disclosure** via the values themselves leaking heap contents\n- **Denial of service** via huge allocation sizes causing OOM\n- **Potential heap corruption** if `roundpow2()` overflows to 0 on large garbage values, causing `malloc(0)` to return a minimal buffer while ZSTD attempts to decompress into it with a huge `outBuffer.size`",
+      "verified": true,
+      "attack_path": "1. Attacker creates a `ZstdBufferWithSegmentsCollection` with `frameCount` segments (e.g., 8 segments across multiple buffers)\n2. Attacker provides a `decompressed_sizes` buffer of exactly `frameCount` bytes (e.g., 8 bytes) instead of `frameCount * 8` bytes (64 bytes)\n3. Validation at line 1563 passes: `frameSizes.len (8) == frameCount (8)`\n4. `frameSizesP` is cast to `unsigned long long*` at line 1485\n5. The nested loop at lines 1582-1585 reads `frameSizesP[offset]` for offset 0 through 7\n6. Only `frameSizesP[0]` is within bounds; `frameSizesP[1]` through `frameSizesP[7]` read 56 bytes of adjacent heap memory\n7. These OOB values become `framePointers[offset].destSize` at line 1619, driving allocation and decompression buffer sizes in worker threads",
+      "evidence": [
+        "c-ext/decompressor.c:1563 — incorrect guard: `frameSizes.len != frameCount`",
+        "c-ext/decompressor.c:1500-1502 — correct guard for comparison: `frameSizes.len != frameCount * (Py_ssize_t)sizeof(unsigned long long)`",
+        "c-ext/decompressor.c:1628-1630 — correct guard in list path (same as 1500-1502)",
+        "c-ext/decompressor.c:1584-1585 — OOB read: `frameSizesP[offset]`",
+        "c-ext/decompressor.c:1619 — OOB value used as destSize: `framePointers[offset].destSize = (size_t)decompressedSize`",
+        "c-ext/decompressor.c:1143 — destSize used as ZSTD output buffer size: `outBuffer.size = decompressedSize`"
+      ],
+      "remediation": "Fix line 1563 to match the correct pattern used in the other two branches:\n\n```c\nif (frameSizes.buf && frameSizes.len != frameCount * (Py_ssize_t)sizeof(unsigned long long)) {\n```\n\nThis ensures the `decompressed_sizes` buffer contains exactly `frameCount` elements of `unsigned long long`, not `frameCount` bytes.",
+      "poc_video_notes": "PoC video not feasible for this C memory safety issue — requires building the extension, crafting specific buffer objects, and demonstrating OOB read via memory inspection tools (e.g., ASAN). The bug is confirmed by code review: the guard condition is provably incorrect compared to the two equivalent branches that do it correctly."
+    },
+    {
+      "severity": "medium",
+      "location": "c-ext/decompressor.c:326-337, zstandard/backend_cffi.py:3840-3842",
+      "description": "The `max_output_size` parameter in `ZstdDecompressor.decompress()` is silently ignored when the ZSTD frame header declares a known content size. This defeats the parameter's purpose as a memory safety cap.\n\nWhen `ZSTD_getFrameContentSize()` returns a known size (not `ZSTD_CONTENTSIZE_UNKNOWN`), both the C and CFFI backends allocate a buffer equal to the declared frame content size, completely bypassing `max_output_size`. The parameter is only consulted when the content size is unknown.\n\nThis affects both backends identically:\n- C backend: lines 326-337 in `decompressor.c`\n- CFFI backend: lines 3840-3842 in `backend_cffi.py`",
+      "impact": "An attacker who can supply crafted ZSTD-compressed data to an application using `decompress(data, max_output_size=N)` can cause the application to allocate arbitrary amounts of memory regardless of the caller's intended cap. A small compressed payload (~100 bytes) can declare a content size of gigabytes in its frame header, causing OOM and denial of service even though the caller explicitly tried to limit output size.",
+      "verified": true,
+      "attack_path": "1. Attacker crafts a ZSTD frame with a declared `frameContentSize` of e.g. 2GB (the frame header stores this value; the compressed payload itself can be tiny)\n2. Application calls `dctx.decompress(attacker_data, max_output_size=10*1024*1024)` believing it caps memory at 10MB\n3. `ZSTD_getFrameContentSize()` returns 2GB (a known size, not UNKNOWN)\n4. Code enters the `else` branch (line 327 in C, line 3840 in CFFI), allocating 2GB without consulting `max_output_size`\n5. Application hits OOM / MemoryError despite the intended safeguard\n\nThe convenience function `zstandard.decompress(data, max_output_size=N)` at `__init__.py:194-209` inherits the same behavior.",
+      "evidence": [
+        "c-ext/decompressor.c:302 — `decompressedSize = ZSTD_getFrameContentSize(source.buf, source.len)`",
+        "c-ext/decompressor.c:327-337 — known-size branch allocates `decompressedSize` bytes, ignores `maxOutputSize`",
+        "c-ext/decompressor.c:315-324 — unknown-size branch is the only path that uses `maxOutputSize`",
+        "zstandard/backend_cffi.py:3823-3842 — identical pattern in CFFI backend",
+        "zstandard/__init__.py:194-209 — convenience wrapper delegates without additional bounds"
+      ],
+      "remediation": "When the frame content size is known, enforce `max_output_size` as an upper bound:\n\n```c\n// C backend fix (decompressor.c, around line 327):\nelse {\n    assert(SIZE_MAX >= PY_SSIZE_T_MAX);\n    if (decompressedSize > PY_SSIZE_T_MAX) {\n        PyErr_SetString(ZstdError, \"frame is too large to decompress on this platform\");\n        goto finally;\n    }\n    if (maxOutputSize > 0 && decompressedSize > (unsigned long long)maxOutputSize) {\n        PyErr_Format(ZstdError, \"frame content size (%llu) exceeds max_output_size (%zd)\",\n                     decompressedSize, maxOutputSize);\n        goto finally;\n    }\n    result = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)decompressedSize);\n    destCapacity = (size_t)decompressedSize;\n}\n```\n\nApply the equivalent fix in `backend_cffi.py`.",
+      "poc_video_notes": "PoC video not generated — the vulnerability is a logical design flaw verifiable by code inspection. Both backends follow the same pattern of ignoring max_output_size when frame content size is known."
+    },
+    {
+      "severity": "medium",
+      "location": "c-ext/decompressor.c:732-733",
+      "description": "In `decompress_content_dict_chain`, when only one chunk is present, the return value uses `buffer1Size` (the declared frame content size from the header) instead of `buffer1ContentSize` (the actual number of bytes produced by decompression, i.e., `outBuffer.pos`).\n\nIf ZSTD ever produces fewer bytes than declared in the frame header while still reporting success (`zresult == 0`), the returned Python bytes object would contain uninitialized heap data in the trailing bytes.",
+      "impact": "Potential exposure of uninitialized heap memory contents to the Python caller. In practice, ZSTD's implementation validates content size internally and `zresult == 0` should guarantee `outBuffer.pos == buffer1Size` for well-formed frames. However, the lack of an explicit assertion means the code relies on a behavioral invariant of the compression library rather than enforcing it — a defense-in-depth violation.",
+      "verified": true,
+      "attack_path": "1. Caller invokes `decompress_content_dict_chain` with a single-chunk list\n2. Frame header declares `frameContentSize = N`\n3. Buffer of size `N` is allocated via `PyMem_Malloc(buffer1Size)` at line 704\n4. ZSTD decompresses into the buffer; actual output is `outBuffer.pos` bytes (stored as `buffer1ContentSize` at line 729)\n5. At line 733, `PyBytes_FromStringAndSize(buffer1, buffer1Size)` copies `buffer1Size` bytes — not `buffer1ContentSize` bytes\n6. If `outBuffer.pos < buffer1Size`, the trailing `(buffer1Size - outBuffer.pos)` bytes are uninitialized heap data returned to the caller\n\nNote: For standard well-formed ZSTD frames, `outBuffer.pos == buffer1Size` when `zresult == 0`. Exploitation requires either a malformed frame that tricks ZSTD, or a future ZSTD behavioral change.",
+      "evidence": [
+        "c-ext/decompressor.c:703 — `buffer1Size = (size_t)frameHeader.frameContentSize`",
+        "c-ext/decompressor.c:729 — `buffer1ContentSize = outBuffer.pos` (actual decompressed size, computed but unused in single-chunk path)",
+        "c-ext/decompressor.c:733 — `result = PyBytes_FromStringAndSize(buffer1, buffer1Size)` (uses declared size, not actual)"
+      ],
+      "remediation": "Use the actual decompressed size instead of the declared frame content size:\n\n```c\nif (1 == chunksLen) {\n    result = PyBytes_FromStringAndSize(buffer1, buffer1ContentSize);\n    goto finally;\n}\n```\n\nAlternatively, add an explicit check:\n\n```c\nif (buffer1ContentSize != buffer1Size) {\n    PyErr_Format(ZstdError, \"chunk 0 decompressed %zd bytes; expected %zd\",\n                 buffer1ContentSize, buffer1Size);\n    goto finally;\n}\nresult = PyBytes_FromStringAndSize(buffer1, buffer1Size);\n```",
+      "poc_video_notes": "PoC video not feasible — exploiting this requires either a malformed ZSTD frame that produces fewer bytes than declared while returning success, or a future libzstd behavioral change. The bug is confirmed by code inspection: buffer1ContentSize is computed but unused in the single-chunk return path."
+    }
+  ]
+}
