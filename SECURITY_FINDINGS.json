@@ -1,0 +1,70 @@
+{
+  "scan_metadata": {
+    "repository": "bisho/python-zstandard",
+    "scan_date": "2026-05-10",
+    "scan_type": "at-rest codebase review",
+    "branch": "cursor/codebase-security-review-a976"
+  },
+  "findings": [
+    {
+      "severity": "high",
+      "location": "c-ext/bufferutil.c:68-69",
+      "description": "Integer overflow in `BufferWithSegments` bounds check allows bypass. The validation `segment->offset + segment->length > (unsigned long long)self->parent.len` uses unsigned 64-bit addition which wraps on overflow. A crafted segments buffer with large offset+length values that sum to a small number passes the bounds check, but subsequent use of `segment->offset` at line 184 (`result->data = (char *)self->data + self->segments[i].offset`) reads from an arbitrary out-of-bounds memory location.",
+      "impact": "An attacker who can construct a `BufferWithSegments` object with crafted segment metadata gains an arbitrary out-of-bounds memory read primitive. This enables information disclosure (reading process memory), and potentially leads to further exploitation depending on how the leaked data is used.",
+      "verified": true,
+      "attack_path": "1. Attacker provides `data` buffer (e.g., 256 bytes) and a `segments` buffer with a crafted entry: `offset=0xFFFFFFFFFFFFFF00, length=0x200`.\n2. The sum wraps: `0xFFFFFFFFFFFFFF00 + 0x200 = 0x100 (256)`, which equals the buffer length.\n3. The check `256 > 256` evaluates to FALSE — validation passes.\n4. When the segment is accessed via `__getitem__` (line 184), `(char*)self->data + 0xFFFFFFFFFFFFFF00` points far outside the heap allocation.\n5. Reading this segment (via `.tobytes()` or buffer protocol) returns arbitrary process memory.",
+      "evidence": [
+        "c-ext/bufferutil.c:68-69 (wrapping addition in bounds check)",
+        "c-ext/bufferutil.c:184 (unchecked offset used as pointer arithmetic)",
+        "c-ext/bufferutil.c:127 (same pattern in BufferWithSegments_FromMemory)",
+        "rust-ext/src/buffers.rs:232 (same pattern in Rust backend)"
+      ],
+      "remediation": "Use overflow-safe arithmetic for the bounds check. Replace:\n```c\nif (segment->offset + segment->length > (unsigned long long)self->parent.len)\n```\nwith:\n```c\nif (segment->offset > (unsigned long long)self->parent.len ||\n    segment->length > (unsigned long long)self->parent.len - segment->offset)\n```\nThis prevents the addition from wrapping by checking offset first, then verifying length fits in the remaining space.",
+      "poc_video_notes": "PoC video not feasible for a memory corruption vulnerability in a C extension — would require a custom CPython debug build to demonstrate the OOB read. The vulnerability is verifiable by code inspection of the wrapping arithmetic."
+    },
+    {
+      "severity": "high",
+      "location": "c-ext/backend_c.c:313-331",
+      "description": "Heap buffer overflow in `safe_pybytes_resize()` when shrinking a PyBytes object with `ob_refcnt > 1`. The fallback path allocates a new buffer of the requested (smaller) size, then copies `PyBytes_GET_SIZE(*obj)` bytes (the old, larger size) into it via `memcpy`, overflowing the destination heap buffer.",
+      "impact": "Heap corruption that can lead to arbitrary code execution. An attacker who triggers the shrinking path with refcount > 1 corrupts adjacent heap metadata/objects, potentially enabling control-flow hijacking.",
+      "verified": true,
+      "attack_path": "1. A PyBytes object of size N is created where refcount > 1 (e.g., single-byte objects are cached singletons in CPython, or concurrent reference in multi-threaded decompression).\n2. `safe_pybytes_resize` is called to shrink to size M < N.\n3. Since `refcnt != 1`, the fallback path executes: allocates `tmp` of size M, then `memcpy(tmp_buf, obj_buf, N)` — copying N bytes into a buffer of size M.\n4. This writes N-M bytes past the end of the heap allocation, corrupting heap metadata and adjacent objects.\n5. Multiple callers invoke this in shrinking mode: `decompressor.c:376`, `decompressionreader.c:277,309,399`, `decompressoriterator.c:83`.",
+      "evidence": [
+        "c-ext/backend_c.c:320 (allocates new buffer of size 'size')",
+        "c-ext/backend_c.c:325-326 (memcpy copies PyBytes_GET_SIZE(*obj) bytes — the OLD larger size)",
+        "c-ext/decompressor.c:376 (shrinking caller: outBuffer.pos < destCapacity)",
+        "c-ext/decompressoriterator.c:83 (shrinking caller: output.pos < outSize)"
+      ],
+      "remediation": "Use `MIN(size, PyBytes_GET_SIZE(*obj))` for the memcpy length:\n```c\nPy_ssize_t copy_size = Py_MIN(size, PyBytes_GET_SIZE(*obj));\nmemcpy(PyBytes_AS_STRING(tmp), PyBytes_AS_STRING(*obj), copy_size);\n```",
+      "poc_video_notes": "PoC video not feasible — triggering refcount > 1 on a freshly allocated PyBytes requires specific CPython internals (singleton caching for size-1 objects) or a race condition during GIL-released decompression. Demonstrating heap corruption requires ASAN or a debug allocator."
+    },
+    {
+      "severity": "medium",
+      "location": "c-ext/decompressor.c:1563",
+      "description": "Incorrect length validation for `decompressed_sizes` buffer in `multi_decompress_to_buffer` when processing `ZstdBufferWithSegmentsCollection`. The check compares `frameSizes.len != frameCount` (comparing bytes to count) instead of the correct `frameSizes.len != frameCount * sizeof(unsigned long long)`. This allows a buffer 8x too short to pass validation.",
+      "impact": "Out-of-bounds heap read when indexing into the undersized `decompressed_sizes` buffer. At line 1585, `frameSizesP[offset]` reads 8 bytes at `offset * 8` from a buffer that may only contain `frameCount` bytes (instead of `frameCount * 8`). This leaks heap memory into decompression size parameters, potentially causing allocation of attacker-influenced sizes or information disclosure.",
+      "verified": true,
+      "attack_path": "1. Attacker calls `decompressor.multi_decompress_to_buffer(frames=collection, decompressed_sizes=buf)` where `collection` is a `ZstdBufferWithSegmentsCollection` with N frames.\n2. Attacker passes `decompressed_sizes` as a buffer of N bytes (not N*8 bytes).\n3. Line 1563: `frameSizes.len != frameCount` → `N != N` → FALSE, check passes.\n4. Line 1585: `frameSizesP[offset]` reads 8 bytes at offset*8 from the N-byte buffer.\n5. For offset >= 1 (when N < 16), this reads past the buffer boundary into adjacent heap memory.",
+      "evidence": [
+        "c-ext/decompressor.c:1563 (buggy check: len != frameCount)",
+        "c-ext/decompressor.c:1500-1502 (correct check in ZstdBufferWithSegments branch: len != frameCount * sizeof(ull))",
+        "c-ext/decompressor.c:1584-1585 (OOB read via frameSizesP[offset])"
+      ],
+      "remediation": "Fix the length check to match the `ZstdBufferWithSegments` branch:\n```c\nif (frameSizes.buf && frameSizes.len != frameCount * (Py_ssize_t)sizeof(unsigned long long)) {\n```"
+    },
+    {
+      "severity": "medium",
+      "location": "c-ext/decompressor.c:63-92",
+      "description": "Signed-to-unsigned conversion of `max_window_size` parameter allows negative values to become extremely large `size_t` values. The parameter is parsed as `Py_ssize_t` (signed) but stored as `size_t` (unsigned) without bounds validation. A negative value like `-1` becomes `SIZE_MAX` (~18 exabytes on 64-bit), effectively disabling window size limits.",
+      "impact": "Denial of service via decompression bomb. With `max_window_size` set to an enormous value (from a negative input), the decompressor will accept frames with arbitrarily large window sizes, allowing a small compressed payload to trigger massive memory allocation during decompression.",
+      "verified": true,
+      "attack_path": "1. Attacker (or misconfigured code) creates: `ZstdDecompressor(max_window_size=-1)`.\n2. At line 92, `self->maxWindowSize = maxWindowSize` assigns -1 (signed) to size_t → becomes SIZE_MAX.\n3. `ZSTD_DCtx_setMaxWindowSize(dctx, SIZE_MAX)` is called in `ensure_dctx` (line 23-24).\n4. The decompressor now accepts frames claiming any window size.\n5. Attacker provides a small compressed frame with a large declared window size → libzstd allocates gigabytes of memory → OOM/DoS.",
+      "evidence": [
+        "c-ext/decompressor.c:63 (Py_ssize_t maxWindowSize = 0)",
+        "c-ext/decompressor.c:92 (self->maxWindowSize = maxWindowSize — implicit signed→unsigned)",
+        "c-ext/decompressor.c:22-24 (passed to ZSTD_DCtx_setMaxWindowSize without range check)"
+      ],
+      "remediation": "Add explicit validation before the assignment:\n```c\nif (maxWindowSize < 0) {\n    PyErr_SetString(PyExc_ValueError, \"max_window_size must be non-negative\");\n    return -1;\n}\nself->maxWindowSize = (size_t)maxWindowSize;\n```"
+    }
+  ]
+}
